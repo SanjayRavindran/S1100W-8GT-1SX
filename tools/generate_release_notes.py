@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import http.client
 import json
 import os
 import re
@@ -17,6 +18,7 @@ from dataclasses import dataclass
 
 
 USER_AGENT = "S1100W-8GT-1SX-ReleaseNotes/1.0"
+DEFAULT_MACHINE = "HASIVO_S1100WP_8GT_1SX_SE"
 MAX_RENDERED_CHANGES = 60
 FALLBACK_COMMIT_COUNT = 15
 
@@ -71,23 +73,43 @@ def github_headers(token: str = "") -> dict[str, str]:
     return headers
 
 
+def _retry_delay_seconds(attempt: int, headers: object | None = None) -> float:
+    """Compute retry delay, honoring numeric Retry-After headers clamped to 1..30s."""
+    if headers is not None:
+        raw_retry_after = headers.get("Retry-After")
+        if raw_retry_after is not None:
+            try:
+                seconds = float(str(raw_retry_after).strip())
+                return max(1.0, min(30.0, seconds))
+            except ValueError:
+                pass
+    return float(2 ** (attempt + 1))
+
+
 def fetch_json_with_retry(url: str, token: str = "", retries: int = 3) -> object:
     """Fetch JSON from GitHub REST API with retries for transient failures."""
     headers = {"User-Agent": USER_AGENT, **github_headers(token)}
     last_err: Exception | None = None
     for attempt in range(retries):
         req = urllib.request.Request(url, headers=headers)
+        delay: float | None = None
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
             last_err = err
-            if err.code not in (429, 500, 502, 503, 504):
+            rate_limited_403 = err.code == 403 and (
+                (err.headers and err.headers.get("X-RateLimit-Remaining") == "0")
+                or (err.headers and err.headers.get("Retry-After") is not None)
+            )
+            if err.code not in (429, 500, 502, 503, 504) and not rate_limited_403:
                 raise
-        except urllib.error.URLError as err:
+            delay = _retry_delay_seconds(attempt, err.headers)
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as err:
             last_err = err
+            delay = _retry_delay_seconds(attempt)
         if attempt < retries - 1:
-            time.sleep(2 ** (attempt + 1))
+            time.sleep(delay if delay is not None else _retry_delay_seconds(attempt))
     raise RuntimeError(f"Failed GET {url}: {last_err}")
 
 
@@ -339,10 +361,11 @@ def build_release_notes(args: argparse.Namespace) -> str:
             prev_cell = f"[`{prev_tag}`]({prev_rel_url})"
         lines.append(f"| **Previous Release** | {prev_cell} |")
 
+    machine = getattr(args, "machine", DEFAULT_MACHINE).strip() or DEFAULT_MACHINE
     lines.extend(
         [
             f"| **Build Date (UTC)** | `{build_date_utc}` |",
-            "| **Target Hardware Profile** | Hasivo S1100W-8GT-1SX (`HASIVO_S1100WP_8GT_1SX_SE`, 8x 2.5GbE RJ45 + 1x 10GbE SFP+, non-PoE) |",
+            f"| **Target Hardware Profile** | Hasivo S1100W-8GT-1SX (`{machine}`, 8x 2.5GbE RJ45 + 1x 10GbE SFP+, non-PoE) |",
             f"| **Compiler** | `{sdcc_ver}` |",
             "| **Network Defaults** | DHCP Client w/ Option 12 (`hostname S1100W`), fallback `192.168.1.28/24`, gw `192.168.1.1`, password `admin` |",
             "",
@@ -479,6 +502,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--upstream", default="logicog/RTLPlayground")
+    parser.add_argument("--machine", default=DEFAULT_MACHINE)
     parser.add_argument("--upstream-dir", required=True)
     parser.add_argument("--target-ref", required=True)
     parser.add_argument("--commit-sha", required=True)

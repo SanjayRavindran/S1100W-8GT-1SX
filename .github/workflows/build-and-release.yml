@@ -34,7 +34,14 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  TARGET_MACHINE: HASIVO_S1100WP_8GT_1SX_SE
+
+defaults:
+  run:
+    shell: bash
 
 concurrency:
   group: rtlplayground-build-${{ github.ref }}
@@ -44,6 +51,7 @@ jobs:
   check:
     name: Check Upstream Main
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       should_build: ${{ steps.upstream.outputs.should_build }}
       target_ref: ${{ steps.upstream.outputs.target_ref }}
@@ -53,39 +61,52 @@ jobs:
       release_tag: ${{ steps.upstream.outputs.release_tag }}
       publish_release: ${{ steps.upstream.outputs.publish_release }}
       force_build: ${{ steps.upstream.outputs.force_build }}
+      machine: ${{ steps.upstream.outputs.machine }}
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Run Pipeline Tooling Unit Tests
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tools -p 'test_*.py' -v
 
       - name: Check Upstream RTLPlayground Main & Compatibility
         id: upstream
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           python3 tools/check_upstream_release.py \
             --event "${{ github.event_name }}" \
             --target-ref "${{ github.event.inputs.target_ref }}" \
             --publish-release "${{ github.event.inputs.publish_release }}" \
             --force-build "${{ github.event.inputs.force_build }}" \
-            --repo "${{ github.repository }}"
+            --repo "${{ github.repository }}" \
+            --machine "${TARGET_MACHINE}"
 
   build:
     name: Build & Verify Firmware
     needs: check
     if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
     container:
       image: debian:trixie
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Build & Packaging Dependencies
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get -o Acquire::Retries=3 update
+          apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             ca-certificates \
             git \
             curl \
@@ -113,10 +134,23 @@ jobs:
 
       - name: Clone Upstream RTLPlayground
         run: |
+          set -euo pipefail
           TARGET_REF="${{ needs.check.outputs.target_ref }}"
           PINNED_SHA="${{ needs.check.outputs.commit_sha }}"
           echo "Cloning logicog/RTLPlayground (ref: ${TARGET_REF}, pinned commit: ${PINNED_SHA})"
-          git clone --filter=blob:none https://github.com/logicog/RTLPlayground.git RTLPlayground
+          for attempt in 1 2 3; do
+            rm -rf RTLPlayground
+            if git clone --filter=blob:none https://github.com/logicog/RTLPlayground.git RTLPlayground; then
+              break
+            fi
+            echo "git clone attempt ${attempt} failed."
+            rm -rf RTLPlayground
+            if [ "${attempt}" -eq 3 ]; then
+              echo "Failed to clone logicog/RTLPlayground after 3 attempts."
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
           git -C RTLPlayground checkout --detach "${PINNED_SHA}"
 
           cd RTLPlayground
@@ -140,33 +174,47 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           SKIP_PUBLISH="false"
           if [ "${{ needs.check.outputs.publish_release }}" = "true" ] && [ "${{ needs.check.outputs.force_build }}" != "true" ]; then
-            HTTP_CODE=$(curl -sS -o /dev/null -w "%{http_code}" \
+            ENCODED_TAG=$(python3 -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["EFFECTIVE_TAG"], safe=""))')
+            HTTP_CODE=$(curl -sS --retry 3 --retry-delay 2 --max-time 20 -o /dev/null -w "%{http_code}" \
               -H "Authorization: Bearer ${GITHUB_TOKEN}" \
               -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${{ github.repository }}/releases/tags/${EFFECTIVE_TAG}")
+              "https://api.github.com/repos/${{ github.repository }}/releases/tags/${ENCODED_TAG}")
             if [ "${HTTP_CODE}" = "200" ]; then
               echo "Release ${EFFECTIVE_TAG} already exists; skipping release publication."
               SKIP_PUBLISH="true"
+            elif [ "${HTTP_CODE}" != "404" ]; then
+              echo "Unexpected HTTP ${HTTP_CODE} checking existing release ${EFFECTIVE_TAG}."
+              exit 1
             fi
           fi
           echo "SKIP_PUBLISH=${SKIP_PUBLISH}" >> "$GITHUB_ENV"
 
       - name: Cache Patched SDCC Toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: RTLPlayground/toolchain
           key: sdcc-trixie-${{ hashFiles('RTLPlayground/sdcc/*') }}
 
       - name: Ensure Patched SDCC Toolchain
         run: |
+          set -euo pipefail
+          export LC_ALL=C
           cd RTLPlayground
           SDCC_DIR="toolchain/sdcc-$(cat sdcc/* | cksum | cut -d' ' -f1)"
-          if [ ! -x "${SDCC_DIR}/bin/sdcc" ]; then
-            echo "Building patched SDCC toolchain at ${SDCC_DIR}..."
+          if [ -x "${SDCC_DIR}/bin/sdcc" ] && "${SDCC_DIR}/bin/sdcc" --version >/dev/null 2>&1; then
+            echo "Restored cached SDCC toolchain at ${SDCC_DIR}"
+          else
+            if [ -e "${SDCC_DIR}" ]; then
+              echo "Cached SDCC toolchain at ${SDCC_DIR} is invalid; rebuilding..."
+              rm -rf "${SDCC_DIR}"
+            else
+              echo "Building patched SDCC toolchain at ${SDCC_DIR}..."
+            fi
             for attempt in 1 2 3; do
-              if sh sdcc/build.sh "$(pwd)/${SDCC_DIR}"; then
+              if sh sdcc/build.sh "$(pwd)/${SDCC_DIR}" && "${SDCC_DIR}/bin/sdcc" --version >/dev/null 2>&1; then
                 break
               fi
               echo "SDCC build attempt ${attempt} failed; cleaning up before retry..."
@@ -175,39 +223,95 @@ jobs:
                 echo "SDCC toolchain build failed after 3 attempts."
                 exit 1
               fi
-              sleep 10
+              sleep $((attempt * 10))
             done
-          else
-            echo "Restored cached SDCC toolchain at ${SDCC_DIR}"
           fi
-          SDCC_VERSION=$("${SDCC_DIR}/bin/sdcc" --version | head -n1)
+          SDCC_VERSION=$("${SDCC_DIR}/bin/sdcc" --version | sed -n '1p')
+          if [ -z "${SDCC_VERSION}" ]; then
+            echo "Failed to query SDCC version."
+            exit 1
+          fi
           echo "SDCC_VERSION=${SDCC_VERSION}" >> "$GITHUB_ENV"
           echo "${SDCC_VERSION}"
 
       - name: Configure S1100W Board Profile
-        run: cp config/s1100w.txt RTLPlayground/config_s1100w.txt
+        run: |
+          set -euo pipefail
+          cp config/s1100w.txt RTLPlayground/config_s1100w.txt
 
       - name: Compile S1100W Firmware & OEM Installer
         run: |
+          set -euo pipefail
           cd RTLPlayground
-          make CI=1 MACHINE=HASIVO_S1100WP_8GT_1SX_SE CONFIG=config_s1100w.txt
+          make CI=1 MACHINE="${{ needs.check.outputs.machine }}" CONFIG=config_s1100w.txt
           make -C installer
 
       - name: Package & Verify Checksums
+        env:
+          TARGET_MACHINE: ${{ needs.check.outputs.machine }}
         run: |
+          set -euo pipefail
           mkdir -p dist
           OEM_BIN="dist/S1100W-OPENSOURCE-${EFFECTIVE_TAG}-OEM-UPGRADE.bin"
           FULL_BIN="dist/S1100W-OPENSOURCE-${EFFECTIVE_TAG}-FULL-FLASH.bin"
+          MEM_FILE="RTLPlayground/output/${TARGET_MACHINE}/rtlplayground.mem"
 
           cp -L RTLPlayground/installer/output/rtlplayground_oem_upgrade.bin "${OEM_BIN}"
           cp -L RTLPlayground/output/rtlplayground.bin "${FULL_BIN}"
           chmod 0644 "${OEM_BIN}" "${FULL_BIN}"
 
+          test -s "${MEM_FILE}" || { echo "Missing or empty memory map: ${MEM_FILE}"; exit 1; }
+
+          python3 - "${FULL_BIN}" "${OEM_BIN}" "RTLPlayground/Makefile" "config/s1100w.txt" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          full_path, oem_path, makefile_path, cfg_path = [Path(p) for p in sys.argv[1:5]]
+          full_bytes = full_path.read_bytes()
+          oem_size = oem_path.stat().st_size
+          makefile_text = makefile_path.read_text(encoding="utf-8", errors="replace")
+
+          def parse_int_var(name: str, default: int | None = None) -> int | None:
+              m = re.search(rf"^{name}\s*[:?]?=\s*(\d+|0x[0-9a-fA-F]+)", makefile_text, re.MULTILINE)
+              return int(m.group(1), 0) if m else default
+
+          expected_size = parse_int_var("IMAGESIZE", 524288)
+          if len(full_bytes) != expected_size:
+              raise SystemExit(
+                  f"Unexpected full-flash size: got {len(full_bytes)} B, expected {expected_size} B"
+              )
+          if oem_size <= len(full_bytes):
+              raise SystemExit(
+                  f"Unexpected OEM upgrade size ({oem_size} B); must exceed full-flash size ({len(full_bytes)} B)"
+              )
+
+          cfg_bytes = cfg_path.read_bytes().replace(b"\r\n", b"\n")
+          default_cfg_off = parse_int_var("DEFAULT_CONFIG_LOCATION")
+          active_cfg_off = parse_int_var("CONFIG_LOCATION")
+          if default_cfg_off is not None and active_cfg_off is not None:
+              for label, offset in (("default", default_cfg_off), ("active", active_cfg_off)):
+                  actual = full_bytes[offset : offset + len(cfg_bytes)]
+                  if actual != cfg_bytes:
+                      raise SystemExit(
+                          f"Embedded {label} startup config mismatch at 0x{offset:x} in {full_path}"
+                      )
+              print(
+                  f"Verified image sizes (FULL={len(full_bytes)} B, OEM={oem_size} B) and embedded config at 0x{default_cfg_off:x}/0x{active_cfg_off:x}."
+              )
+          elif cfg_bytes not in full_bytes:
+              raise SystemExit(f"Startup config bytes not found inside {full_path}")
+          else:
+              print(
+                  f"Verified image sizes (FULL={len(full_bytes)} B, OEM={oem_size} B) and embedded config bytes."
+              )
+          PY
+
           echo "=== Realtek Container Checksum Verification (OEM Upgrade) ==="
           python3 tools/calcsum.py "${OEM_BIN}"
 
           echo "=== CRC-16 Verification (Full 512KB Flash Image) ==="
-          ./RTLPlayground/tools/output/HASIVO_S1100WP_8GT_1SX_SE/crc_calculator -v "${FULL_BIN}"
+          ./RTLPlayground/tools/output/${TARGET_MACHINE}/crc_calculator -v "${FULL_BIN}"
 
           (cd dist && sha256sum *.bin > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
@@ -219,9 +323,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           python3 tools/generate_release_notes.py \
             --repo "${{ github.repository }}" \
             --upstream "logicog/RTLPlayground" \
+            --machine "${{ needs.check.outputs.machine }}" \
             --upstream-dir "RTLPlayground" \
             --target-ref "${{ needs.check.outputs.target_ref }}" \
             --commit-sha "${COMMIT_FULL_SHA}" \
@@ -231,13 +337,13 @@ jobs:
             --oem-bin "${OEM_BIN}" \
             --full-bin "${FULL_BIN}" \
             --sha256sums "dist/SHA256SUMS.txt" \
-            --mem-file "RTLPlayground/output/HASIVO_S1100WP_8GT_1SX_SE/rtlplayground.mem" \
+            --mem-file "RTLPlayground/output/${{ needs.check.outputs.machine }}/rtlplayground.mem" \
             --sdcc-version "${SDCC_VERSION}" \
             --output "release_notes.md"
           cat release_notes.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Build Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: S1100W-OPENSOURCE-${{ env.EFFECTIVE_TAG }}
           path: dist/*
@@ -246,7 +352,7 @@ jobs:
 
       - name: Publish to GitHub Releases
         if: needs.check.outputs.publish_release == 'true' && env.SKIP_PUBLISH != 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.EFFECTIVE_TAG }}
           name: S1100W-8GT-1SX Open-Source Firmware (${{ env.EFFECTIVE_TAG }})

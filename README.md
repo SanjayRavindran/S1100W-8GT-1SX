@@ -105,9 +105,9 @@ Comprehensive technical references detailing the inner workings of the original 
 This repository includes a continuous integration build pipeline located at [`.github/workflows/build-and-release.yml`](.github/workflows/build-and-release.yml).
 
 ### How It Works:
-1. **Weekly Upstream `main` Tracking & Commit Pinning:** Runs weekly on Sundays at `02:00 UTC` (`cron: '0 2 * * 0'`) via [`tools/check_upstream_release.py`](tools/check_upstream_release.py). It resolves the `main` branch head commit on [logicog/RTLPlayground](https://github.com/logicog/RTLPlayground) via the GitHub API, verifies board compatibility (`machine/HASIVO_S1100WP_8GT_1SX_SE.h` and `installer/Makefile`), parses `VERSION` from the upstream `Makefile`, and skips redundant builds if `v<VERSION>-<short_sha>` is already published.
-2. **Hermetic Cross-Compilation (`debian:trixie`):** Provisions an isolated Debian Trixie build container matching upstream CI, checks out the pinned upstream commit SHA, compiles and caches the patched SDCC 4.6.0 toolchain (`sdcc/build.sh` with retry support), and compiles `MACHINE=HASIVO_S1100WP_8GT_1SX_SE` with `--Werror` (`CI=1`) using [`config/s1100w.txt`](config/s1100w.txt).
-3. **Packaging & Dual Checksum Verification:** Builds `make -C installer` single-threaded to package the Realtek OEM upgrade container, validates it with [`tools/calcsum.py`](tools/calcsum.py), validates the raw 512 KB SPI image with `crc_calculator -v`, and generates `SHA256SUMS.txt`.
+1. **Weekly Upstream `main` Tracking & Commit Pinning:** Runs weekly on Sundays at `02:00 UTC` (`cron: '0 2 * * 0'`) via [`tools/check_upstream_release.py`](tools/check_upstream_release.py) (pre-validated by [`tools/test_pipeline.py`](tools/test_pipeline.py)). It resolves the `main` branch head commit on [logicog/RTLPlayground](https://github.com/logicog/RTLPlayground) via the GitHub API, verifies `installer/Makefile` plus board compatibility via `machine/machines.json` and `machine/pcb/<pcb>.c` (including symlink resolution, with fallback to legacy `machine/HASIVO_S1100WP_8GT_1SX_SE.h` for older commits), parses `VERSION` from the upstream `Makefile`, and skips redundant builds if `v<VERSION>-<short_sha>` is already published.
+2. **Hermetic Cross-Compilation (`debian:trixie`):** Provisions an isolated Debian Trixie build container matching upstream CI (using Node 24-native GitHub Actions, retries on `apt-get` / `git clone`, and job timeouts), checks out the pinned upstream commit SHA, compiles and caches the patched SDCC 4.6.0 toolchain (`sdcc/build.sh` with cache validation and retry support), and compiles `MACHINE=HASIVO_S1100WP_8GT_1SX_SE` with `--Werror` (`CI=1`) using [`config/s1100w.txt`](config/s1100w.txt).
+3. **Packaging, Binary Assertions & Dual Checksum Verification:** Builds `make -C installer` single-threaded to package the Realtek OEM upgrade container, asserts expected `FULL-FLASH` / `OEM-UPGRADE` binary sizes and embedded startup config placement (`0x6f000`/`0x70000`), validates the OEM container with [`tools/calcsum.py`](tools/calcsum.py), validates the raw 512 KB SPI image with `crc_calculator -v`, and generates `SHA256SUMS.txt`.
 4. **Automated Release Notes & GitHub Releases:** [`tools/generate_release_notes.py`](tools/generate_release_notes.py) diffs first-parent upstream commits since the previous published release, categorizes PRs/commits (`S1100W-Specific Changes`, `Firmware, Networking & Web UI`, `Other Board & Hardware Support`, `Documentation, Tests & Build Tooling`), and embeds build metadata, SHA-256 checksums, and 8051 memory layout. Scheduled runs (and manual `workflow_dispatch` runs with `publish_release=true`) publish both `OEM-UPGRADE.bin` and `FULL-FLASH.bin` plus `SHA256SUMS.txt` under [Releases](../../releases)—keeping the git tree free of binaries. Manual `workflow_dispatch` supports `target_ref` (default `main`, or any branch/tag/SHA), `publish_release`, and `force_build`.
 
 ---
@@ -195,7 +195,8 @@ S1100W-8GT-1SX/
 └── tools/
     ├── calcsum.py                             # Realtek container checksum verification tool
     ├── check_upstream_release.py              # Upstream RTLPlayground main-branch & compatibility checker
-    └── generate_release_notes.py              # Automated release-notes & categorized changelog generator
+    ├── generate_release_notes.py              # Automated release-notes & categorized changelog generator
+    └── test_pipeline.py                       # Standard-library unit tests for CI pipeline tooling
 ```
 
 ---
